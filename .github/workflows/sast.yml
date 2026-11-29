@@ -1,0 +1,97 @@
+name: sast
+
+# IT-4157 / risco 14 - Semgrep CE no runner ARC (sem custo, sem servico externo alem do registro de regras).
+# MODO RELATORIO: nao bloqueia merge nem deploy. Fase 2: criar a variavel do repositorio SAST_BLOQUEIO=sim
+# para o passo "Portao" barrar achado de severidade alta (ERROR do Semgrep).
+# Criterio: alta e critica barram; media e baixa so alertam. Relatorio SARIF anexado a cada execucao.
+# Dependencias do Semgrep instaladas com hash (.github/sast/requirements.txt), gerado a partir do requirements.in.
+
+on:
+  pull_request:
+  push:
+    branches: [master]
+  schedule:
+    - cron: "50 19 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  sast:
+    runs-on: arc-runner-set
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Instalar Semgrep (versao e hashes fixos)
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          python3 -m venv "$RUNNER_TEMP/sast"
+          "$RUNNER_TEMP/sast/bin/python" -m pip install --no-cache-dir --require-hashes --only-binary=:all: \
+            -r .github/sast/requirements.txt
+          "$RUNNER_TEMP/sast/bin/semgrep" --version
+
+      - name: Varredura
+        continue-on-error: true
+        env:
+          SEMGREP_SEND_METRICS: "off"
+          SEMGREP_ENABLE_VERSION_CHECK: "0"
+        run: |
+          rm -f "$RUNNER_TEMP/sast.rc"
+          RC=0
+          "$RUNNER_TEMP/sast/bin/semgrep" scan \
+            --config p/java --config p/python --config p/javascript --config p/owasp-top-ten \
+            --exclude src/test --exclude target --exclude node_modules --exclude dist --exclude build \
+            --metrics off --disable-version-check \
+            --sarif --output "$RUNNER_TEMP/sast.sarif" . || RC=$?
+          echo "$RC" > "$RUNNER_TEMP/sast.rc"
+          [ "$RC" -eq 0 ]
+
+      - name: Anexar relatorio
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: sast-semgrep-sarif
+          path: ${{ runner.temp }}/sast.sarif
+          retention-days: 365
+          if-no-files-found: warn
+
+      - name: Resumo (regra, arquivo e linha)
+        if: always()
+        run: |
+          {
+            echo "## SAST Semgrep (modo relatorio, nao bloqueia)"
+            RC=$(cat "$RUNNER_TEMP/sast.rc" 2>/dev/null || echo "sem-codigo")
+            if [ "$RC" != "0" ] || [ ! -s "$RUNNER_TEMP/sast.sarif" ]; then
+              echo "**ERRO: a varredura NAO foi executada** (codigo: $RC). Este resultado nao significa ausencia de achados. Veja o log dos passos anteriores e avise o Squad Plataforma."
+              echo "::warning title=SAST nao executou::A varredura falhou (codigo $RC)."
+            else
+              python3 - "$RUNNER_TEMP/sast.sarif" <<'PY'
+          import json, sys, collections
+          run = json.load(open(sys.argv[1]))["runs"][0]
+          lv = {x["id"]: x.get("defaultConfiguration", {}).get("level", "warning") for x in run["tool"]["driver"]["rules"]}
+          r = run["results"]
+          for x in r:
+              x["level"] = lv.get(x["ruleId"], "warning")
+          c = collections.Counter(x["level"] for x in r)
+          print(f"Achados: {len(r)} (alta: {c['error']}, media: {c['warning']}, baixa: {c['note']}). Relatorio SARIF anexado como artefato.")
+          if r:
+              print()
+              print("| Nivel | Regra | Arquivo |")
+              print("|---|---|---|")
+              for x in sorted(r, key=lambda x: x.get("level", ""))[:50]:
+                  l = x["locations"][0]["physicalLocation"]
+                  print(f"| {x.get('level')} | {x['ruleId'].split('.')[-1]} | {l['artifactLocation']['uri']}:{l['region']['startLine']} |")
+          PY
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+          true
+
+      - name: Portao
+        if: vars.SAST_BLOQUEIO == 'sim'
+        run: |
+          N=$(python3 -c "import json,sys;r=json.load(open(sys.argv[1]))['runs'][0];lv={x['id']:x.get('defaultConfiguration',{}).get('level') for x in r['tool']['driver']['rules']};print(sum(1 for x in r['results'] if lv.get(x['ruleId'])=='error'))" "$RUNNER_TEMP/sast.sarif")
+          echo "Achados de severidade alta: $N"
+          [ "$N" -eq 0 ]
