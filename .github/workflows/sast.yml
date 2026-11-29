@@ -1,6 +1,6 @@
 name: sast
 
-# IT-4157 / risco 14 - Semgrep CE no runner ARC (sem custo, sem servico externo alem do registro de regras).
+# IT-4157 / risco 14 - Semgrep CE em runner hospedado pelo GitHub (sem custo, sem servico externo alem do registro de regras).
 # MODO RELATORIO: nao bloqueia merge nem deploy. Fase 2: criar a variavel do repositorio SAST_BLOQUEIO=sim
 # para o passo "Portao" barrar achado de severidade alta (ERROR do Semgrep).
 # Criterio: alta e critica barram; media e baixa so alertam. Relatorio SARIF anexado a cada execucao.
@@ -19,8 +19,8 @@ permissions:
 
 jobs:
   sast:
-    runs-on: arc-runner-set
-    timeout-minutes: 30
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
 
