@@ -1,9 +1,11 @@
 name: sast
 
-# IT-4157 / risco 14 - Semgrep CE em runner hospedado pelo GitHub (sem custo, sem servico externo alem do registro de regras).
-# MODO RELATORIO: nao bloqueia merge nem deploy. Fase 2: criar a variavel do repositorio SAST_BLOQUEIO=sim
-# para o passo "Portao" barrar achado de severidade alta (ERROR do Semgrep).
-# Criterio: alta e critica barram; media e baixa so alertam. Relatorio SARIF anexado a cada execucao.
+# SUP-24914 / risco 14 - Semgrep CE no runner ARC (sem custo, sem servico externo alem do registro de regras).
+# MODO RELATORIO: nao bloqueia merge nem deploy ate a variavel do repositorio SAST_BLOQUEIO=sim (fase 2).
+# Com a variavel, o passo "Portao" roda so em pull_request e barra achado NOVO de severidade alta ou media
+# (ERROR e WARNING do Semgrep): a varredura do PR usa --baseline-commit com a base do PR, entao achado que ja existia
+# na base nao bloqueia. Achado suprimido por nosemgrep nao conta. No push na branch padrao e no agendamento a varredura
+# e completa e so relata. Relatorio SARIF anexado a cada execucao.
 # Dependencias do Semgrep instaladas com hash (.github/sast/requirements.txt), gerado a partir do requirements.in.
 
 on:
@@ -23,6 +25,8 @@ jobs:
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          fetch-depth: 0
 
       - name: Instalar Semgrep (versao e hashes fixos)
         continue-on-error: true
@@ -38,10 +42,14 @@ jobs:
         env:
           SEMGREP_SEND_METRICS: "off"
           SEMGREP_ENABLE_VERSION_CHECK: "0"
+          EVENTO: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
         run: |
           rm -f "$RUNNER_TEMP/sast.rc"
           RC=0
-          "$RUNNER_TEMP/sast/bin/semgrep" scan \
+          BASE=()
+          if [ "$EVENTO" = "pull_request" ]; then BASE=(--baseline-commit "$BASE_SHA"); fi
+          "$RUNNER_TEMP/sast/bin/semgrep" scan "${BASE[@]}" \
             --config p/java --config p/python --config p/javascript --config p/owasp-top-ten \
             --exclude src/test --exclude target --exclude node_modules --exclude dist --exclude build \
             --metrics off --disable-version-check \
@@ -62,7 +70,7 @@ jobs:
         if: always()
         run: |
           {
-            echo "## SAST Semgrep (modo relatorio, nao bloqueia)"
+            echo "## SAST Semgrep (PR: so achados novos em relacao a base; push e agendamento: varredura completa)"
             RC=$(cat "$RUNNER_TEMP/sast.rc" 2>/dev/null || echo "sem-codigo")
             if [ "$RC" != "0" ] || [ ! -s "$RUNNER_TEMP/sast.sarif" ]; then
               echo "**ERRO: a varredura NAO foi executada** (codigo: $RC). Este resultado nao significa ausencia de achados. Veja o log dos passos anteriores e avise o Squad Plataforma."
@@ -89,9 +97,64 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
           true
 
-      - name: Portao
-        if: vars.SAST_BLOQUEIO == 'sim'
+      - name: Resumo de nosemgrep
+        if: always()
+        continue-on-error: true
         run: |
-          N=$(python3 -c "import json,sys;r=json.load(open(sys.argv[1]))['runs'][0];lv={x['id']:x.get('defaultConfiguration',{}).get('level') for x in r['tool']['driver']['rules']};print(sum(1 for x in r['results'] if lv.get(x['ruleId'])=='error'))" "$RUNNER_TEMP/sast.sarif")
-          echo "Achados de severidade alta: $N"
-          [ "$N" -eq 0 ]
+          python3 - ${{ github.event_name == 'pull_request' && 'pr' || '' }} <<'PY' >> "$GITHUB_STEP_SUMMARY"
+          import re, subprocess, sys
+
+          PADRAO = re.compile(r"nosemgrep(?::\s*([\w.\-]+))?(.*)")
+          CARD = re.compile(r"\b[A-Z]{2,}-\d+\b")
+
+
+          def achados(texto, arquivo):
+              saida = []
+              for numero, linha in enumerate(texto.splitlines(), 1):
+                  m = PADRAO.search(linha)
+                  if m:
+                      motivo = m.group(2).strip(" -:#/*")
+                      card = CARD.search(motivo)
+                      saida.append((arquivo, numero, m.group(1) or "(sem regra)", motivo, card.group(0) if card else "sem card"))
+              return saida
+
+
+          def varrer():
+              arquivos = subprocess.run(["git", "grep", "-lI", "nosemgrep"], capture_output=True, text=True).stdout.split()
+              saida = []
+              for a in arquivos:
+                  if a.startswith(".github/workflows/sast.yml"):
+                      continue
+                  saida += achados(open(a, encoding="utf-8", errors="replace").read(), a)
+              return saida
+
+
+          def adicionados(diff):
+              return sum(1 for l in diff.splitlines() if l.startswith("+") and not l.startswith("+++") and "nosemgrep" in l)
+
+
+          if __name__ == "__main__":
+              todos = varrer()
+              print(f"## Exceções nosemgrep: {len(todos)}")
+              if todos:
+                  print("| Arquivo | Regra | Motivo | Card |")
+                  print("|---|---|---|---|")
+                  for a, n, regra, motivo, card in todos:
+                      print(f"| {a}:{n} | {regra} | {motivo} | {card} |")
+              if len(sys.argv) > 1:
+                  novos = adicionados(subprocess.run(["git", "diff", "HEAD^1", "HEAD", "-U0"], capture_output=True, text=True).stdout)
+                  if novos:
+                      print(f"\n**Este pull request adiciona {novos} nosemgrep. Exige aprovação de um tech lead ou tech manager.**")
+          PY
+
+      - name: Portao
+        if: vars.SAST_BLOQUEIO == 'sim' && github.event_name == 'pull_request'
+        run: |
+          python3 - "$RUNNER_TEMP/sast.sarif" <<'PY'
+          import json, sys
+          r = json.load(open(sys.argv[1]))["runs"][0]
+          lv = {x["id"]: x.get("defaultConfiguration", {}).get("level", "warning") for x in r["tool"]["driver"]["rules"]}
+          n = sum(1 for x in r["results"] if not x.get("suppressions") and lv.get(x["ruleId"], "warning") in ("error", "warning"))
+          print(f"Achados novos de severidade alta ou media: {n}")
+          sys.exit(1 if n else 0)
+          PY
